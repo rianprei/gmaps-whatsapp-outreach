@@ -6,10 +6,11 @@ Scripts locais em Python para buscar negocios no Google Maps sem site proprio, v
 
 - `cdp.py` — cliente CDP minimo (`127.0.0.1:9222`, configuravel via `CDP_PORT`).
 - `trava.py` — trava de arquivo (`fcntl.flock`) para impedir concorrencia na aba do WhatsApp.
-- `maps_busca.py` — busca negocios no Google Maps (janela minimizada) filtrando nota minima, minimo de avaliacoes, ausencia de site proprio e celular brasileiro (`55 + DDD + 9XXXXXXXX`).
+- `maps_busca.py` — busca negocios no Google Maps (janela minimizada) filtrando nota minima, minimo de avaliacoes, ausencia de site proprio **ou site quebrado/expirado** (`404`/`410`/`5xx`/timeout/parking, tratando `403`/`429` como inconclusivo) e celular brasileiro (`55 + DDD + 9XXXXXXXX`), incluindo WhatsApp secundario encontrado em links `wa.me/` e `api.whatsapp.com`.
 - `maps_coleta.py` — coleta ficha detalhada (horarios, avaliacoes, fotos do proprietario, Instagram) a partir de `leads/maps_full/<slug>.json`.
 - `verificar_wa.py` — consulta `WAWebQueryExistsJob.queryWidExists` antes do disparo para pular numeros sem WhatsApp.
 - `enviar_um.py` — envia uma mensagem para um numero, deduplica contra `msgs/envios.jsonl` e registra o resultado.
+- `enviar_img.py` — envia uma imagem (ex.: print mobile da previa) com legenda curta via CDP, com `--dry-run` e deduplicacao.
 - `enviar.py` — dispara a partir de `msgs/fila.csv` respeitando `optout.txt`, janela horaria e limite diario.
 - `rodar_lote.py` — dispara um lote diario a partir de `_lista.tsv` + arquivos `<slug>.txt` individuais (padrao: **20/dia**, intervalo **1080–1440 s**, corte **19h**).
 - `vigia_resp.py` — acompanha respostas novas em `WAWebCollections.Chat` com estado persistido (`msgs/vigia_estado.json`) e protecao contra surrogates UTF-8.
@@ -34,13 +35,15 @@ brave --remote-debugging-port=9222
 
 ## Fluxo de uso
 
-### 1. Buscar negocios no Google Maps
+### 1. Buscar negocios no Google Maps (sem site ou site quebrado)
 
 ```bash
 python3 maps_busca.py 100 "barbearia Centro" "restaurante Bairro" --nota-min 4.5
+# Modo rapido (pula cards com botao Site):
+python3 maps_busca.py 100 "barbearia Centro" --so-sem-site
 ```
 
-Gera `leads/_busca.jsonl` e `leads/candidatos.json` (ignorados pelo `.gitignore`).
+Gera `leads/_busca.jsonl` e `leads/candidatos.json` com `site_status` (`sem_site`, `rede_social`, `ok`, `quebrado_*`, `inconclusivo_*`) e `whatsapp_extra` (ignorados pelo `.gitignore`).
 
 ### 2. Validar quais numeros tem WhatsApp
 
@@ -76,6 +79,12 @@ python3 -u enviar.py \
   --max-intervalo 1440 \
   --ate-hora 19 \
   --limite-dia 20
+```
+
+**Opcao C — Imagem (print da previa) + legenda (`enviar_img.py`):**
+
+```bash
+python3 enviar_img.py 5500900000001 previa.jpg exemplos/exemplo-negocio.txt exemplo-negocio --dry-run
 ```
 
 ### 4. Monitorar respostas

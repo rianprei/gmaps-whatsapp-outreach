@@ -1,17 +1,20 @@
-"""Busca no Google Maps (via CDP, janela minimizada) negocios locais sem site proprio.
+"""Busca no Google Maps (via CDP, janela minimizada) negocios locais sem site ou com site quebrado.
 
 Filtra por minimo de avaliacoes, nota >= 4.5 (configuravel), ausencia de site proprio
-e telefone celular brasileiro (55 + DDD + 9XXXXXXXX).
+(ou site fora do ar/expirado) e celular brasileiro (55 + DDD + 9XXXXXXXX),
+incluindo WhatsApp secundario divulgado em links wa.me/ ou api.whatsapp.com.
 Saida: leads/_busca.jsonl e leads/candidatos.json.
 
 Uso:
-  python3 maps_busca.py 100 "barbearia Centro" "restaurante Bairro"
+  python3 maps_busca.py 100 "barbearia Centro" "restaurante Bairro" [--so-sem-site]
 """
 import argparse
 import json
 import re
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 from maps_coleta import Aba
@@ -33,6 +36,9 @@ return {telefone:tel?tel.getAttribute('data-item-id').replace('phone:tel:',''):n
 categoria:(g('button.DkEaL')||{}).innerText||null,endereco:(g('button[data-item-id=address]')||{}).innerText||null,
 nota:m?+m[1].replace(',','.'):0,n:m?+m[2].replace(/\./g,''):0,links}})()"""
 
+REDE_SOCIAL = re.compile(r"wa\.me|whatsapp|instagram|facebook|linktr\.ee|bio\.link|g\.page", re.I)
+EXPIRADO = re.compile(r"domain.{0,20}expired|dom[ií]nio.{0,20}expirad|account suspended|conta suspensa|this domain is for sale", re.I)
+
 
 def wa_de(tel):
     d = re.sub(r"\D", "", tel or "")
@@ -43,12 +49,52 @@ def wa_de(tel):
     return "55" + d if len(d) == 11 and d[2] == "9" else None
 
 
+def wa_dos_links(links):
+    achados = []
+    for u in links or []:
+        m = re.search(r"(?:wa\.me/|api\.whatsapp\.com/send\?[^#]*phone=)(\+?\d{10,15})", u or "", re.I)
+        if m:
+            w = wa_de(m.group(1))
+            if w and w not in achados:
+                achados.append(w)
+    return achados
+
+
+def testar_site(url, timeout=6):
+    if not url:
+        return "sem_site"
+    if REDE_SOCIAL.search(url):
+        return "rede_social"
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            code = getattr(r, "status", 200)
+            body = r.read(16384).decode("utf-8", errors="ignore")
+            if code in (404, 410) or code >= 500:
+                return f"quebrado_{code}"
+            if EXPIRADO.search(body):
+                return "quebrado_expirado"
+            return "ok"
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 429):
+            return f"inconclusivo_{e.code}"
+        if e.code in (404, 410) or e.code >= 500:
+            return f"quebrado_{e.code}"
+        return f"inconclusivo_{e.code}"
+    except Exception as e:
+        return f"quebrado_{type(e).__name__}"
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Busca negocios no Google Maps sem site proprio.")
+    ap = argparse.ArgumentParser(description="Busca negocios no Google Maps sem site ou com site quebrado.")
     ap.add_argument("min_avaliacoes", type=int, help="Minimo de avaliacoes no Google")
     ap.add_argument("buscas", nargs="+", help="Termos de busca (ex: 'barbearia Centro')")
     ap.add_argument("--nota-min", type=float, default=4.5, help="Nota minima (padrao: 4.5)")
     ap.add_argument("--rolagens", type=int, default=15, help="Rolagens da lista por busca (padrao: 15)")
+    ap.add_argument("--so-sem-site", action="store_true", help="Pula cards com botao Site (modo rapido)")
     args = ap.parse_args()
 
     OUT.mkdir(parents=True, exist_ok=True)
@@ -73,19 +119,21 @@ def main():
                     vistos.add(c["url"])
             alvo = [
                 c for c in novos
-                if c["n"] >= args.min_avaliacoes and c["nota"] >= args.nota_min and not c["site_card"] and not c["patrocinado"]
+                if c["n"] >= args.min_avaliacoes and c["nota"] >= args.nota_min and not c["patrocinado"] and (not args.so_sem_site or not c["site_card"])
             ]
-            print(f"{q}: {len(cards)} cards, {len(alvo)} candidatos sem site", flush=True)
+            print(f"{q}: {len(cards)} cards, {len(alvo)} para conferir", flush=True)
             for c in alvo:
                 a.ir(c["url"] + "?hl=pt-BR", 7)
                 p = a.js(PLACE) or {}
-                w = wa_de(p.get("telefone"))
-                site = p.get("site") or ""
-                real = site and not re.search(r"wa\.me|whatsapp|instagram|facebook", site)
-                ok = (not real) and bool(w)
-                cand[c["url"]] = {**c, **p, "whatsapp": w, "valido": ok}
+                w_tel = wa_de(p.get("telefone"))
+                w_links = wa_dos_links(p.get("links"))
+                w = w_tel or (w_links[0] if w_links else None)
+                w_extra = [x for x in w_links if x != w]
+                st_site = testar_site(p.get("site") or "")
+                ok = (st_site in ("sem_site", "rede_social") or st_site.startswith("quebrado_")) and bool(w)
+                cand[c["url"]] = {**c, **p, "whatsapp": w, "whatsapp_extra": w_extra, "site_status": st_site, "valido": ok}
                 cand_p.write_text(json.dumps(cand, ensure_ascii=False, indent=1), encoding="utf-8")
-                print(f"  {'OK ' if ok else '-- '}{c['nome']} {p.get('nota')} ({p.get('n')}) site={p.get('site')} tel={p.get('telefone')}", flush=True)
+                print(f"  {'OK ' if ok else '-- '}{c['nome']} {p.get('nota')} ({p.get('n')}) site={st_site} tel={p.get('telefone')} extra={w_extra}", flush=True)
                 time.sleep(3)
     finally:
         a.fechar()
